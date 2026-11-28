@@ -95,23 +95,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             adapter_ok()
             audit.event("stream_slots_recovered")
 
+    async def watchdog_pass(last_recovery: float) -> float:
+        if not runtime["adapterHealthy"] and time.monotonic() - last_recovery > 5:
+            last_recovery = time.monotonic()
+            await asyncio.to_thread(recover_slots)
+        now = time.time()
+        indicator_healthy = indicator.healthy(now)
+        for session in sessions.streaming():
+            if now >= session.expires_at:
+                await asyncio.to_thread(revoke_stream, session, reason="session_expired", close_session=True)
+                continue
+            if not indicator_healthy:
+                await asyncio.to_thread(revoke_stream, session, reason="indicator_unhealthy", close_session=True)
+                continue
+            if now - session.viewer_last_seen_at > settings.viewer_heartbeat_timeout_seconds:
+                await asyncio.to_thread(revoke_stream, session, reason="viewer_heartbeat_lost", close_session=False)
+        return last_recovery
+
     async def watchdog() -> None:
         last_recovery = 0.0
         while True:
-            if not runtime["adapterHealthy"] and time.monotonic() - last_recovery > 5:
-                last_recovery = time.monotonic()
-                await asyncio.to_thread(recover_slots)
-            now = time.time()
-            indicator_healthy = indicator.healthy(now)
-            for session in sessions.streaming():
-                if now >= session.expires_at:
-                    await asyncio.to_thread(revoke_stream, session, reason="session_expired", close_session=True)
-                    continue
-                if not indicator_healthy:
-                    await asyncio.to_thread(revoke_stream, session, reason="indicator_unhealthy", close_session=True)
-                    continue
-                if now - session.viewer_last_seen_at > settings.viewer_heartbeat_timeout_seconds:
-                    await asyncio.to_thread(revoke_stream, session, reason="viewer_heartbeat_lost", close_session=False)
+            try:
+                last_recovery = await watchdog_pass(last_recovery)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # An unexpected error (for example an audit log write failure) must
+                # not end the watchdog: it is what revokes expired streams. Treat the
+                # adapter as unhealthy so admission stays closed until recovery runs.
+                adapter_error(exc)
             await asyncio.sleep(1)
 
     @asynccontextmanager
